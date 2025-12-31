@@ -1,0 +1,498 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  Navigation, 
+  Map as MapIcon, 
+  Settings, 
+  Trash2, 
+  Play, 
+  Square, 
+  ChevronUp, 
+  ChevronDown,
+  Sparkles,
+  Camera,
+  MessageSquare,
+  FileText,
+  Send,
+  Loader2,
+  X,
+  Zap
+} from 'lucide-react';
+
+// --- Constants & Helpers ---
+const EARTH_RADIUS = 6371000;
+const apiKey = ""; // Environment provides this at runtime
+
+const toRad = (value) => (value * Math.PI) / 180;
+const toDeg = (value) => (value * 180) / Math.PI;
+
+const getDistance = (lat1, lon1, lat2, lon2) => {
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+            Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return EARTH_RADIUS * c;
+};
+
+const getBearing = (lat1, lon1, lat2, lon2) => {
+  const y = Math.sin(toRad(lon2 - lon1)) * Math.cos(toRad(lat2));
+  const x = Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
+            Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(toRad(lon2 - lon1));
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+};
+
+// --- Gemini API Utilities ---
+async function callGemini(prompt, imageData = null) {
+  const model = "gemini-2.5-flash-preview-09-2025";
+  let retries = 0;
+  const maxRetries = 5;
+
+  const payload = {
+    contents: [{
+      parts: [
+        { text: prompt },
+        ...(imageData ? [{ inlineData: { mimeType: "image/png", data: imageData.split(',')[1] } }] : [])
+      ]
+    }]
+  };
+
+  while (retries <= maxRetries) {
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error?.message || "API Error");
+      return data.candidates?.[0]?.content?.parts?.[0]?.text;
+    } catch (err) {
+      if (retries === maxRetries) throw err;
+      await new Promise(r => setTimeout(r, Math.pow(2, retries) * 1000));
+      retries++;
+    }
+  }
+}
+
+const App = () => {
+  // --- Standard App State ---
+  const [position, setPosition] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [heading, setHeading] = useState(0);
+  const [speed, setSpeed] = useState(0);
+  const [isTracking, setIsTracking] = useState(false);
+  const [pointA, setPointA] = useState(null);
+  const [pointB, setPointB] = useState(null);
+  const [implementWidth, setImplementWidth] = useState(6.0);
+  const [crossTrackError, setCrossTrackError] = useState(0);
+  const [viewMode, setViewMode] = useState('map'); 
+  const [error, setError] = useState(null);
+
+  // --- Mock Mode State ---
+  const [isMockMode, setIsMockMode] = useState(false);
+  const mockIntervalRef = useRef(null);
+
+  // --- AI Feature State ---
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiResponse, setAiResponse] = useState("");
+  const [chatInput, setChatInput] = useState("");
+  const [chatHistory, setChatHistory] = useState([]);
+  
+  const canvasRef = useRef(null);
+  const watchIdRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  // --- GPS Tracking Logic ---
+  const startTracking = useCallback(() => {
+    setError(null);
+
+    if (isMockMode) {
+      setIsTracking(true);
+      // Start a simulated path
+      let lat = 51.5074;
+      let lon = -0.1278;
+      mockIntervalRef.current = setInterval(() => {
+        lat += 0.00002; // Move North
+        lon += 0.000005; // Slightly East
+        const mockPos = { lat, lon, timestamp: Date.now(), accuracy: 0.5 };
+        setPosition(mockPos);
+        setHeading(15);
+        setSpeed(2.2); // ~8km/h
+        setHistory(prev => [...prev.slice(-1000), mockPos]);
+        if (pointA && pointB) calculateGuidance(mockPos);
+      }, 500);
+      return;
+    }
+
+    if (!navigator.geolocation) {
+      setError("Geolocation not supported. Use 'Simulated GPS' in Setup to test.");
+      return;
+    }
+
+    setIsTracking(true);
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        const { latitude, longitude, heading: gHeading, speed: gSpeed, accuracy } = pos.coords;
+        const newPos = { lat: latitude, lon: longitude, timestamp: pos.timestamp, accuracy };
+        setPosition(newPos);
+        if (gHeading !== null) setHeading(gHeading);
+        if (gSpeed !== null) setSpeed(gSpeed);
+        setHistory(prev => [...prev.slice(-1000), newPos]);
+        if (pointA && pointB) calculateGuidance(newPos);
+      },
+      (err) => {
+        setError(`GPS Error: ${err.message}. Try enabling 'Simulated GPS' in Setup.`);
+        setIsTracking(false);
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+    );
+  }, [pointA, pointB, isMockMode]);
+
+  const stopTracking = () => {
+    if (watchIdRef.current) navigator.geolocation.clearWatch(watchIdRef.current);
+    if (mockIntervalRef.current) clearInterval(mockIntervalRef.current);
+    setIsTracking(false);
+  };
+
+  const calculateGuidance = (current) => {
+    if (!pointA || !pointB) return;
+    const abLineBearing = getBearing(pointA.lat, pointA.lon, pointB.lat, pointB.lon);
+    const currentBearing = getBearing(pointA.lat, pointA.lon, current.lat, current.lon);
+    const distFromA = getDistance(pointA.lat, pointA.lon, current.lat, current.lon);
+    const angle = toRad(currentBearing - abLineBearing);
+    let errorMeters = Math.sin(angle) * distFromA;
+    const passOffset = Math.round(errorMeters / implementWidth);
+    setCrossTrackError(errorMeters - (passOffset * implementWidth));
+  };
+
+  // --- AI Functions ---
+  const generateWorkLog = async () => {
+    setAiLoading(true);
+    const totalDist = history.reduce((acc, curr, idx) => {
+      if (idx === 0) return 0;
+      return acc + getDistance(history[idx-1].lat, history[idx-1].lon, curr.lat, curr.lon);
+    }, 0);
+    
+    const durationMin = history.length > 0 ? (history[history.length-1].timestamp - history[0].timestamp) / 60000 : 0;
+    const area = (totalDist * implementWidth) / 10000; 
+
+    const prompt = `Act as a professional agronomist. Analyze this tractor work session and provide a structured summary report in bullet points. 
+    Session Stats: 
+    - Area covered: ${area.toFixed(2)} hectares
+    - Total Distance: ${totalDist.toFixed(0)} meters
+    - Duration: ${durationMin.toFixed(1)} minutes
+    - Implement Width: ${implementWidth} meters
+    - Avg Speed: ${(speed * 3.6).toFixed(1)} km/h.
+    Provide observations on efficiency and fuel consumption.`;
+
+    try {
+      const res = await callGemini(prompt);
+      setAiResponse(res);
+      setViewMode('ai');
+    } catch (e) {
+      setError("AI generation failed.");
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleImageUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setAiLoading(true);
+    const reader = new FileReader();
+    reader.onloadend = async () => {
+      const base64 = reader.result;
+      try {
+        const res = await callGemini("Identify what is in this agricultural photo. Is it a weed, a pest, or a crop disease? Suggest treatment options.", base64);
+        setAiResponse(res);
+        setViewMode('ai');
+      } catch (e) {
+        setError("Image analysis failed.");
+      } finally {
+        setAiLoading(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const sendChatMessage = async () => {
+    if (!chatInput.trim()) return;
+    const userMsg = chatInput;
+    setChatInput("");
+    setChatHistory(prev => [...prev, { role: 'user', text: userMsg }]);
+    setAiLoading(true);
+    try {
+      const res = await callGemini(`Farmer Question: ${userMsg}. Provide concise agricultural advice.`);
+      setChatHistory(prev => [...prev, { role: 'ai', text: res }]);
+    } catch (e) {
+      setChatHistory(prev => [...prev, { role: 'ai', text: "Signal lost." }]);
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  // --- Rendering Canvas ---
+  useEffect(() => {
+    if (viewMode !== 'map' || !canvasRef.current || !position) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, rect.width, rect.height);
+    const centerX = rect.width / 2;
+    const centerY = rect.height / 2;
+    const zoom = 15; 
+
+    // History
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = implementWidth * zoom;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = 0.3;
+    ctx.beginPath();
+    history.forEach((pt, i) => {
+      const dx = (pt.lon - position.lon) * 111320 * Math.cos(toRad(position.lat)) * zoom;
+      const dy = -(pt.lat - position.lat) * 111320 * zoom;
+      if (i === 0) ctx.moveTo(centerX + dx, centerY + dy);
+      else ctx.lineTo(centerX + dx, centerY + dy);
+    });
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // A-B Lines
+    if (pointA && pointB) {
+      const abBearing = getBearing(pointA.lat, pointA.lon, pointB.lat, pointB.lon);
+      const rad = -toRad(abBearing - 90);
+      ctx.strokeStyle = '#3b82f6';
+      ctx.setLineDash([5, 5]);
+      for (let i = -10; i <= 10; i++) {
+        const offset = i * implementWidth * zoom;
+        const lx1 = centerX + Math.cos(rad) * 2000 + Math.sin(rad) * offset;
+        const ly1 = centerY + Math.sin(rad) * 2000 - Math.cos(rad) * offset;
+        const lx2 = centerX - Math.cos(rad) * 2000 + Math.sin(rad) * offset;
+        const ly2 = centerY - Math.sin(rad) * 2000 - Math.cos(rad) * offset;
+        ctx.beginPath(); ctx.moveTo(lx1, ly1); ctx.lineTo(lx2, ly2); ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+
+    // Tractor
+    ctx.save();
+    ctx.translate(centerX, centerY);
+    ctx.rotate(toRad(heading));
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath(); ctx.moveTo(0, -15); ctx.lineTo(10, 15); ctx.lineTo(-10, 15); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }, [position, history, heading, pointA, pointB, implementWidth, viewMode]);
+
+  return (
+    <div className="flex flex-col h-screen w-full bg-slate-950 text-white overflow-hidden font-sans select-none">
+      
+      {/* Header */}
+      <div className="bg-slate-900 p-4 border-b border-slate-800 flex justify-between items-center z-20 shadow-lg">
+        <div className="flex items-center gap-3">
+          <div className="bg-emerald-600 p-2 rounded-lg">
+            <Navigation className="w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-xl font-black tracking-tight flex items-center gap-2">
+              AGRI-TRACK {isMockMode && <span className="text-[10px] bg-amber-500 text-black px-1 rounded">SIM</span>}
+            </h1>
+            <p className="text-[10px] text-slate-400 font-mono">ACC: {position?.accuracy?.toFixed(1) || '--'}M</p>
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-3xl font-black font-mono text-emerald-400">{(speed * 3.6).toFixed(1)} <span className="text-xs text-slate-400">KM/H</span></div>
+        </div>
+      </div>
+
+      <div className="relative flex-1 bg-black overflow-hidden">
+        {viewMode === 'map' ? (
+          <>
+            <canvas ref={canvasRef} className="w-full h-full" />
+            
+            {/* Guidance Lightbar */}
+            {pointA && pointB && isTracking && (
+              <div className="absolute top-4 left-1/2 -translate-x-1/2 w-4/5 max-w-sm">
+                <div className="bg-slate-900/95 backdrop-blur-md rounded-xl p-3 border border-slate-700 shadow-2xl">
+                  <div className="flex justify-between items-center mb-1 px-1 text-[10px] font-bold uppercase text-blue-400">
+                    <span>L</span>
+                    <span className={`text-xl font-mono ${Math.abs(crossTrackError) < 0.2 ? 'text-emerald-400' : 'text-white'}`}>
+                      {Math.abs(crossTrackError).toFixed(2)}m
+                    </span>
+                    <span>R</span>
+                  </div>
+                  <div className="flex gap-1 h-8">
+                    {Array.from({ length: 11 }).map((_, i) => {
+                      const val = (i - 5) * 0.4;
+                      const active = (crossTrackError > 0 && val > 0 && val < crossTrackError) || (crossTrackError < 0 && val < 0 && val > crossTrackError);
+                      return <div key={i} className={`flex-1 rounded-sm transition-all duration-200 ${i === 5 ? 'bg-white' : active ? 'bg-amber-400 scale-y-110 shadow-[0_0_8px_rgba(251,191,36,0.5)]' : 'bg-slate-800'}`} />;
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* A-B Drop Controls */}
+            <div className="absolute right-4 bottom-4 flex flex-col gap-4">
+              {!pointA && (
+                <button onClick={() => position && setPointA(position)} className="w-16 h-16 bg-blue-600 rounded-full font-black text-2xl shadow-2xl border-2 border-white/20 active:scale-90">A</button>
+              )}
+              {pointA && !pointB && (
+                <button onClick={() => position && setPointB(position)} className="w-16 h-16 bg-emerald-600 rounded-full font-black text-2xl shadow-2xl border-2 border-white/20 active:scale-90 animate-pulse">B</button>
+              )}
+            </div>
+          </>
+        ) : viewMode === 'settings' ? (
+          <div className="p-6 space-y-6 overflow-y-auto h-full bg-slate-950">
+            <h2 className="text-xl font-bold flex items-center gap-2 text-blue-400"><Settings className="w-5 h-5"/> Tool Setup</h2>
+            
+            <div className="bg-slate-900 p-5 rounded-2xl border border-slate-800">
+              <p className="text-xs font-bold text-slate-400 mb-4 uppercase tracking-widest">Implement Width (m)</p>
+              <div className="flex items-center justify-between gap-4">
+                <button onClick={() => setImplementWidth(w => Math.max(1, w - 0.5))} className="p-4 bg-slate-800 rounded-xl active:bg-slate-700"><ChevronDown /></button>
+                <span className="text-5xl font-mono font-bold">{implementWidth.toFixed(1)}</span>
+                <button onClick={() => setImplementWidth(w => w + 0.5)} className="p-4 bg-slate-800 rounded-xl active:bg-slate-700"><ChevronUp /></button>
+              </div>
+            </div>
+
+            <div className="bg-slate-900 p-5 rounded-2xl border border-slate-800 flex justify-between items-center">
+              <div>
+                <p className="font-bold">Simulated GPS Mode</p>
+                <p className="text-xs text-slate-500">Enable this if real GPS is blocked by browser</p>
+              </div>
+              <button 
+                onClick={() => {
+                  stopTracking();
+                  setIsMockMode(!isMockMode);
+                }}
+                className={`p-3 rounded-xl flex items-center gap-2 transition-all ${isMockMode ? 'bg-amber-500 text-black font-bold' : 'bg-slate-800 text-slate-400'}`}
+              >
+                <Zap size={18} /> {isMockMode ? "ON" : "OFF"}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4 pt-4">
+              <button onClick={() => setHistory([])} className="p-4 bg-red-900/20 border border-red-500/30 rounded-xl flex items-center gap-2 justify-center font-bold text-red-400"><Trash2 size={18}/> Clear Map</button>
+              <button onClick={() => {setPointA(null); setPointB(null);}} className="p-4 bg-blue-900/20 border border-blue-500/30 rounded-xl flex items-center gap-2 justify-center font-bold text-blue-400"><Navigation size={18}/> Reset A-B</button>
+            </div>
+          </div>
+        ) : (
+          <div className="h-full flex flex-col bg-slate-950">
+            <div className="p-4 border-b border-slate-800 bg-slate-900 flex justify-between items-center">
+              <h2 className="text-xl font-bold flex items-center gap-2"><Sparkles className="text-amber-400" /> AI Assistant</h2>
+              {aiResponse && <button onClick={() => setAiResponse("")} className="text-slate-400"><X size={20}/></button>}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {aiLoading && (
+                <div className="flex flex-col items-center justify-center py-20 text-slate-400">
+                  <Loader2 className="w-10 h-10 animate-spin mb-4 text-amber-400" />
+                  <p className="animate-pulse">Consulting Gemini Farm Network...</p>
+                </div>
+              )}
+
+              {!aiLoading && !aiResponse && chatHistory.length === 0 && (
+                <div className="grid grid-cols-1 gap-4 mt-4">
+                  <button onClick={generateWorkLog} className="flex items-center gap-4 p-5 bg-slate-900 border border-slate-800 rounded-2xl hover:bg-slate-800 transition-colors">
+                    <div className="p-3 bg-amber-500/10 rounded-xl text-amber-500"><FileText /></div>
+                    <div className="text-left">
+                      <p className="font-bold">✨ Smart Work Log</p>
+                      <p className="text-xs text-slate-400">Analyze coverage and efficiency</p>
+                    </div>
+                  </button>
+                  <button onClick={() => fileInputRef.current?.click()} className="flex items-center gap-4 p-5 bg-slate-900 border border-slate-800 rounded-2xl hover:bg-slate-800 transition-colors">
+                    <div className="p-3 bg-emerald-500/10 rounded-xl text-emerald-500"><Camera /></div>
+                    <div className="text-left">
+                      <p className="font-bold">✨ Identify Pest/Crop ID</p>
+                      <p className="text-xs text-slate-400">Detect weeds or diseases from photo</p>
+                    </div>
+                  </button>
+                </div>
+              )}
+
+              {(aiResponse || chatHistory.length > 0) && (
+                <div className="space-y-4 pb-20">
+                  {aiResponse && (
+                    <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 text-sm whitespace-pre-wrap leading-relaxed shadow-lg">
+                      <div className="flex items-center gap-2 mb-2 text-amber-400 font-bold uppercase text-[10px] tracking-widest">Agronomist Note</div>
+                      {aiResponse}
+                    </div>
+                  )}
+                  {chatHistory.map((msg, i) => (
+                    <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                      <div className={`max-w-[85%] p-4 rounded-2xl text-sm ${msg.role === 'user' ? 'bg-blue-600' : 'bg-slate-800 border border-slate-700'}`}>
+                        {msg.text}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 bg-slate-900 border-t border-slate-800 flex gap-2 pb-10">
+              <input 
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && sendChatMessage()}
+                placeholder="Ask an agronomy question..."
+                className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-amber-500"
+              />
+              <button onClick={sendChatMessage} disabled={aiLoading} className="bg-amber-500 p-3 rounded-xl hover:bg-amber-600 disabled:opacity-50 transition-colors">
+                <Send size={20} className="text-slate-950"/>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <input type="file" ref={fileInputRef} className="hidden" accept="image/*" onChange={handleImageUpload} />
+
+      {/* Primary Navigation Footer */}
+      <div className="bg-slate-900 p-4 border-t border-slate-800 flex justify-around items-center z-20 pb-10 shadow-[0_-10px_20px_rgba(0,0,0,0.5)]">
+        <button onClick={() => setViewMode('map')} className={`flex flex-col items-center gap-1 ${viewMode === 'map' ? 'text-emerald-400' : 'text-slate-500'}`}>
+          <MapIcon size={28} />
+          <span className="text-[10px] font-bold">GUIDE</span>
+        </button>
+
+        <button 
+          onClick={isTracking ? stopTracking : startTracking}
+          className={`w-20 h-20 -mt-12 flex items-center justify-center rounded-full shadow-2xl transition-all border-[6px] border-slate-950 ${isTracking ? 'bg-red-500' : 'bg-emerald-500'}`}
+        >
+          {isTracking ? <Square size={28} fill="white" /> : <Play size={28} fill="white" className="ml-1" />}
+        </button>
+
+        <button onClick={() => setViewMode('ai')} className={`flex flex-col items-center gap-1 ${viewMode === 'ai' ? 'text-amber-400' : 'text-slate-500'}`}>
+          <Sparkles size={28} />
+          <span className="text-[10px] font-bold">AI HELP</span>
+        </button>
+
+        <button onClick={() => setViewMode('settings')} className={`flex flex-col items-center gap-1 ${viewMode === 'settings' ? 'text-blue-400' : 'text-slate-500'}`}>
+          <Settings size={28} />
+          <span className="text-[10px] font-bold">SETUP</span>
+        </button>
+      </div>
+
+      {error && (
+        <div className="bg-red-600 text-[10px] font-black text-center py-2 px-4 uppercase tracking-widest fixed top-0 w-full z-[100] animate-pulse">
+          {error}
+        </div>
+      )}
+
+      {/* Orientation Lock */}
+      <div className="hidden portrait:flex fixed inset-0 bg-slate-950 z-[100] flex-col items-center justify-center p-10 text-center">
+        <div className="w-16 h-16 border-4 border-slate-400 border-t-amber-500 rounded-full animate-spin mb-6" />
+        <h2 className="text-2xl font-black uppercase tracking-widest">Rotate Phone</h2>
+        <p className="text-slate-400 mt-2 max-w-xs">Tractor guidance works best in Landscape mode on your dashboard mount.</p>
+      </div>
+    </div>
+  );
+};
+
+export default App;
